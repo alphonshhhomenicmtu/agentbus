@@ -403,3 +403,253 @@ func TestWatchOnBindsAKeySentWithADuplicate(t *testing.T) {
 		t.Fatalf("a retry after the removal made a new on: %+v", live)
 	}
 }
+
+// Every ask_agent, review_turn and run_command opens a session with a standing
+// watch-on that stays live. FireWatchOns runs every second on control, so its
+// record reads and SQLite writes must stay O(1) with respect to unrelated
+// standing ons: one record read on an idle tick, and one shared cursor write
+// when an unrelated turn ends (#219).
+func TestWatchOnsCostDoesNotGrowWithStandingOns(t *testing.T) {
+	q, _ := open(t)
+	r := runner(t, q, 5)
+	record, last := endedRecord(t, q)
+	q.ReadReplyWith(func(session, turn string) (string, error) { return "reply of " + turn, nil })
+
+	reads := 0
+	read := func(kind string, after int64, limit int) ([]RecordEvent, error) {
+		reads++
+		return record(kind, after, limit)
+	}
+
+	coord := job(t, q, "")
+	_, ca := take(t, q, r)
+	if _, _, err := q.Start(r.ID, ca.ID, ca.Number, lease); err != nil {
+		t.Fatal(err)
+	}
+
+	const opened = 200
+	var watched Job
+	for i := range opened {
+		s := fmt.Sprintf("asked%04d", i)
+		if i == 42 {
+			var err error
+			watched, err = askTurn(q, asked(coord.Session, coord.Turn, coord.Session, 1), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = string(watched.Session)
+		}
+		if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: s}, coord.Session, "", "session/"+s,
+			Maker{Session: coord.Session, Turn: coord.Turn}, &testLimits, last()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writes := func() int64 {
+		t.Helper()
+		var n int64
+		if err := q.db.QueryRow(`SELECT total_changes()`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// 1. Idle tick: nothing ended.
+	reads = 0
+	before := writes()
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 0 {
+		t.Fatalf("idle tick: delivered %d err %v", n, err)
+	}
+	if reads != 1 {
+		t.Errorf("idle tick read the record %d times for %d standing ons, want 1", reads, opened)
+	}
+	if delta := writes() - before; delta != 0 {
+		t.Errorf("idle tick wrote %d rows for %d standing ons, want 0", delta, opened)
+	}
+
+	// 2. One turn in an unwatched session ends.
+	other := job(t, q, "")
+	runEnd(t, q, r, other)
+	reads = 0
+	before = writes()
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 0 {
+		t.Fatalf("unrelated turn tick: delivered %d err %v", n, err)
+	}
+	if reads != 1 {
+		t.Errorf("unrelated turn tick read the record %d times for %d standing ons, want 1", reads, opened)
+	}
+	if delta := writes() - before; delta > 1 {
+		t.Errorf("unrelated turn tick wrote %d rows for %d standing ons, want at most 1", delta, opened)
+	}
+
+	// 3. The one watched turn ends: delivered once to coord with O(1) reads/writes.
+	runEnd(t, q, r, watched)
+	reads = 0
+	before = writes()
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 1 {
+		t.Fatalf("watched turn tick: delivered %d err %v, want 1", n, err)
+	}
+	if reads != 1 {
+		t.Errorf("watched turn tick read the record %d times for %d standing ons, want 1", reads, opened)
+	}
+	if delta := writes() - before; delta > 10 {
+		t.Errorf("watched turn tick wrote %d rows for %d standing ons, want O(1)", delta, opened)
+	}
+	got := deliveriesOf(t, q, coord.Session)
+	if len(got) != 1 || got[0].Links.ResultOf.Turn != watched.Turn {
+		t.Fatalf("deliveries to coord = %+v, want 1 carrying %s", got, watched.Turn)
+	}
+}
+
+// An upgraded jobs.db has live watch-ons with their own cursors and no
+// watch_cursors row yet. FireWatchOns seeds the shared cursor from the
+// minimum cursor among live ons, while still skipping events at or before
+// each on's own stored cursor.
+func TestWatchOnsUpgradedDBSeedsSharedCursorFromMinimum(t *testing.T) {
+	q, _ := open(t)
+	r := runner(t, q, 5)
+	read, last := endedRecord(t, q)
+	q.ReadReplyWith(func(session, turn string) (string, error) { return "reply of " + turn, nil })
+
+	first := job(t, q, "")
+	second := job(t, q, "")
+	// Register onA before first ends (from=0).
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: first.Session}, "target_a", OnReportEvery, "", Maker{}, nil, last()); err != nil {
+		t.Fatal(err)
+	}
+	runEnd(t, q, r, first)
+	seqAfterFirst := last()
+
+	// Register onB after first ended (from=seqAfterFirst).
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: first.Session}, "target_b", OnReportEvery, "", Maker{}, nil, seqAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: second.Session}, "target_b", OnReportEvery, "", Maker{}, nil, seqAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+	runEnd(t, q, r, second)
+
+	// Simulate an upgraded database with no watch_cursors row yet.
+	if _, err := q.db.Exec(`DELETE FROM watch_cursors`); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("upgraded tick delivered %d turns, want 2 (first -> target_a, second -> target_b)", n)
+	}
+	if gotA := deliveriesOf(t, q, "target_a"); len(gotA) != 1 || gotA[0].Links.ResultOf.Turn != first.Turn {
+		t.Fatalf("target_a got %+v, want only %s", gotA, first.Turn)
+	}
+	if gotB := deliveriesOf(t, q, "target_b"); len(gotB) != 1 || gotB[0].Links.ResultOf.Turn != second.Turn {
+		t.Fatalf("target_b got %+v, want only %s (must skip first at seq <= on.cursor)", gotB, second.Turn)
+	}
+	cur, had, err := q.readWatchCursor(DefaultTeam, OnTurnCompleted)
+	if err != nil || !had || cur != last() {
+		t.Fatalf("watch_cursors = (%d, %v, %v), want (%d, true, nil)", cur, had, err, last())
+	}
+}
+
+// If RegisterWatchOn is called with a starting seq earlier than the current
+// shared watch cursor, the shared cursor rewinds to that seq without causing
+// older watch-ons to double-deliver turns they already processed.
+func TestWatchOnsRewindsSharedCursorWhenNewOnStartsEarlier(t *testing.T) {
+	q, _ := open(t)
+	r := runner(t, q, 5)
+	read, last := endedRecord(t, q)
+	q.ReadReplyWith(func(session, turn string) (string, error) { return "reply of " + turn, nil })
+
+	watchedA := job(t, q, "")
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: watchedA.Session}, "target_a", OnReportEvery, "", Maker{}, nil, last()); err != nil {
+		t.Fatal(err)
+	}
+	runEnd(t, q, r, watchedA)
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 1 {
+		t.Fatalf("first tick: delivered %d err %v, want 1", n, err)
+	}
+
+	// Shared cursor is now at seq=1. Register a new on with from=0 for a new
+	// turn whose record seq happens to be 1 (simulated via a custom reader)
+	// after rewinding the cursor.
+	watchedB := job(t, q, "")
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: watchedB.Session}, "target_b", OnReportEvery, "", Maker{}, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	cur, had, err := q.readWatchCursor(DefaultTeam, OnTurnCompleted)
+	if err != nil || !had || cur != 0 {
+		t.Fatalf("watch_cursors after lower-from register = (%d, %v, %v), want (0, true, nil)", cur, had, err)
+	}
+	runEnd(t, q, r, watchedB)
+
+	// Next tick replays seq=1 (already in on_fires for target_a) and seq=2 (new for target_b).
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 1 {
+		t.Fatalf("second tick after rewind: delivered %d err %v, want 1", n, err)
+	}
+	if gotA := deliveriesOf(t, q, "target_a"); len(gotA) != 1 {
+		t.Fatalf("target_a got %d deliveries after rewind, want 1 (no duplicate)", len(gotA))
+	}
+	if gotB := deliveriesOf(t, q, "target_b"); len(gotB) != 1 || gotB[0].Links.ResultOf.Turn != watchedB.Turn {
+		t.Fatalf("target_b got %+v, want 1 carrying %s", gotB, watchedB.Turn)
+	}
+}
+
+// When ErrFull interrupts fan-out across two every watch-ons watching the same
+// session, the shared cursor stays before that event so the second watcher
+// delivers on a later tick once queue capacity frees up, while the first
+// watcher is not delivered twice.
+func TestWatchOnsFullQueueLeavesSharedCursorForRemainingWatcher(t *testing.T) {
+	q, _ := open(t)
+	r := runner(t, q, 5)
+	read, last := endedRecord(t, q)
+	q.ReadReplyWith(func(session, turn string) (string, error) { return "reply of " + turn, nil })
+
+	watched := job(t, q, "")
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: watched.Session}, "target_1", OnReportEvery, "", Maker{}, nil, last()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: watched.Session}, "target_2", OnReportEvery, "", Maker{}, nil, last()); err != nil {
+		t.Fatal(err)
+	}
+	runEnd(t, q, r, watched)
+
+	// Fill the queue to MaxQueued-1 so only the first watcher's delivery fits.
+	var fillers []Job
+	for range MaxQueued - 1 {
+		fillers = append(fillers, job(t, q, ""))
+	}
+
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 1 {
+		t.Fatalf("tick at MaxQueued-1: delivered %d err %v, want 1", n, err)
+	}
+	t1, t2 := len(deliveriesOf(t, q, "target_1")), len(deliveriesOf(t, q, "target_2"))
+	if t1+t2 != 1 || t1 > 1 || t2 > 1 {
+		t.Fatalf("after partial tick: t1=%d t2=%d, want exactly one watcher delivered", t1, t2)
+	}
+	// Shared cursor must NOT have moved past watched's seq.
+	if cur, had, err := q.readWatchCursor(DefaultTeam, OnTurnCompleted); err != nil || !had || cur != 0 {
+		t.Fatalf("watch_cursors after ErrFull = (%d, %v, %v), want (0, true, nil)", cur, had, err)
+	}
+
+	// Free one queue slot by finishing whichever queued job is taken first.
+	j, a := take(t, q, r)
+	if _, _, err := q.Start(r.ID, a.ID, a.Number, lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.End(r.ID, a.ID, a.Number, Finish{Status: Finished, Result: json.RawMessage(`{"session":"` + j.Session + `","state":"finished"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	_ = fillers
+
+	if n, err := q.FireWatchOns(DefaultTeam, read, nil, nil, nil); err != nil || n != 1 {
+		t.Fatalf("tick after freeing slot: delivered %d err %v, want 1", n, err)
+	}
+	if len(deliveriesOf(t, q, "target_1")) != 1 || len(deliveriesOf(t, q, "target_2")) != 1 {
+		t.Fatalf("after recovery tick: t1=%d t2=%d, want 1 and 1", len(deliveriesOf(t, q, "target_1")), len(deliveriesOf(t, q, "target_2")))
+	}
+	if cur, had, err := q.readWatchCursor(DefaultTeam, OnTurnCompleted); err != nil || !had || cur != last() {
+		t.Fatalf("watch_cursors after recovery = (%d, %v, %v), want (%d, true, nil)", cur, had, err, last())
+	}
+}

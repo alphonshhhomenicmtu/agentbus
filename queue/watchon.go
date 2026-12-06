@@ -223,6 +223,9 @@ func (q *Queue) RegisterWatchOn(team, event string, filter OnFilter, to, report,
 		if err := markBefore(tx, team, o.ID, filter.Session); err != nil {
 			return err
 		}
+		if err := syncWatchCursorOnRegister(tx, team, event, from); err != nil {
+			return err
+		}
 		return nil
 	})
 	if errors.Is(err, errFound) {
@@ -289,18 +292,20 @@ func reaches(tx *sql.Tx, team, from, target string) (bool, error) {
 }
 
 // FireWatchOns is the control loop's check for ons over a session: for each
-// live one, it reads the record's turn.ended events past its cursor and moves
-// the cursor. An every on delivers each turn of its watched session it reads,
-// as FireOns does for an on over one turn. A done on holds the turn instead,
-// and then, read or not this tick, delivers the turn it holds once its session
-// has nothing in flight (waits). It says how many turns it queued. to, name and
-// agent are FireOns'. A full queue stops the check with no error and leaves the
-// cursor and the held turn, to try again later.
+// event kind with live watch-ons, it reads the record's events once past the
+// team's shared watch cursor (watch_cursors), fans matching turns out by
+// watched session, and moves that shared cursor once per page. An every on
+// delivers each turn of its watched session it reads, as FireOns does for an on
+// over one turn. A done on holds the turn instead, and then, read or not this
+// tick, delivers the turn it holds once its session has nothing in flight
+// (waits). It says how many turns it queued. to, name and agent are FireOns'.
+// A full queue stops the check with no error and leaves the shared cursor
+// before the undelivered event (and any held turn in place), to try again later.
 func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf) (int, error) {
 	if read == nil {
 		return 0, nil
 	}
-	rows, err := q.db.Query(`SELECT id, event, session, maker, filter, limits, COALESCE(cursor, 0), COALESCE(report, '') FROM ons
+	rows, err := q.db.Query(`SELECT id, event, session, maker, filter, limits, COALESCE(cursor, 0), COALESCE(report, ''), COALESCE(held, '') FROM ons
 		WHERE team = ? AND subject = '' AND filter IS NOT NULL AND off IS NULL ORDER BY created, id`, team)
 	if err != nil {
 		return 0, fmt.Errorf("queue: list ons: %w", err)
@@ -309,7 +314,7 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
 	for rows.Next() {
 		var l watchOn
 		var mk, fl string
-		if err := rows.Scan(&l.id, &l.event, &l.session, &mk, &fl, &l.limits, &l.cursor, &l.report); err == nil {
+		if err := rows.Scan(&l.id, &l.event, &l.session, &mk, &fl, &l.limits, &l.cursor, &l.report, &l.held); err == nil {
 			l.report = storedReport(l.report)
 			err = json.Unmarshal([]byte(mk), &l.maker)
 			if err == nil {
@@ -329,49 +334,109 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	n := 0
+	if len(ons) == 0 {
+		return 0, nil
+	}
+
+	type eventGroup struct {
+		bySession map[string][]watchOn
+		minCursor int64
+	}
+	var eventOrder []string
+	groups := make(map[string]*eventGroup)
 	for _, o := range ons {
-		budget, err := limitsOf(o.limits)
+		g, ok := groups[o.event]
+		if !ok {
+			g = &eventGroup{
+				bySession: make(map[string][]watchOn),
+				minCursor: o.cursor,
+			}
+			groups[o.event] = g
+			eventOrder = append(eventOrder, o.event)
+		} else if o.cursor < g.minCursor {
+			g.minCursor = o.cursor
+		}
+		g.bySession[o.filter.Session] = append(g.bySession[o.filter.Session], o)
+	}
+
+	n := 0
+	newlyHeld := map[string]bool{}
+	for _, evName := range eventOrder {
+		g := groups[evName]
+		storedCursor, hadRow, err := q.readWatchCursor(team, evName)
 		if err != nil {
 			return n, err
 		}
-		evs, err := read(recordKindOf(o.event), o.cursor, recordPage)
+		startCursor := g.minCursor
+		if hadRow && storedCursor > startCursor {
+			startCursor = storedCursor
+		}
+
+		evs, err := read(recordKindOf(evName), startCursor, recordPage)
 		if err != nil {
 			return n, err
 		}
+
+		advanced := startCursor
+		hitFull := false
 		for _, e := range evs {
-			// A removal since the list was read wins, as in FireOns.
-			if off, err := q.onOff(o.id); err != nil {
-				return n, err
-			} else if off {
-				break
-			}
-			// A turn job of the watched session: deliver its reply, or hold it.
-			// Any other event (another session's turn, a turn this queue never
-			// ran) only moves the cursor.
-			did, why, fired, held := "", "", false, ""
 			j, err := q.JobByTurn(team, e.Turn)
-			if err == nil {
-				// A turn this on has read already, such as one that had ended
-				// when the on was made (its row is written then), only moves the
-				// cursor, even when its turn.ended is written after that.
-				if read, rerr := q.onRead(o.id, e.Turn); rerr != nil {
-					return n, rerr
-				} else if read {
-					j = Job{}
-				}
-			}
 			switch {
 			case errors.Is(err, ErrNotFound):
+				advanced = e.Seq
+				continue
 			case err != nil:
 				return n, err
-			case j.Kind == KindTurn && string(j.Session) == o.filter.Session && o.report == OnReportDone:
-				fired, held = true, j.Turn
-			case j.Kind == KindTurn && string(j.Session) == o.filter.Session:
-				fired = true
-				did, why, err = q.deliverResult(team, o.id, o.session, o.maker.Turn, j, to, name, agent, budget, nil)
+			}
+			if j.Kind != KindTurn {
+				advanced = e.Seq
+				continue
+			}
+
+			watchers := g.bySession[string(j.Session)]
+			for _, o := range watchers {
+				if e.Seq <= o.cursor {
+					continue
+				}
+				// A removal since the list was read wins, as in FireOns.
+				if off, err := q.onOff(o.id); err != nil {
+					return n, err
+				} else if off {
+					continue
+				}
+				// A turn this on has read already (from markBefore or a partial
+				// earlier tick that hit ErrFull on another watcher) is skipped.
+				if seen, rerr := q.onRead(o.id, e.Turn); rerr != nil {
+					return n, rerr
+				} else if seen {
+					continue
+				}
+
+				if o.report == OnReportDone {
+					if err := q.tx(func(tx *sql.Tx) error {
+						if _, err := tx.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
+							o.id, e.Turn, "", "", nanos(q.now())); err != nil {
+							return fmt.Errorf("queue: write on fire: %w", err)
+						}
+						if _, err := tx.Exec(`UPDATE ons SET held = ? WHERE id = ?`, j.Turn, o.id); err != nil {
+							return fmt.Errorf("queue: hold a result: %w", err)
+						}
+						return nil
+					}); err != nil {
+						return n, err
+					}
+					newlyHeld[o.id] = true
+					continue
+				}
+
+				budget, err := limitsOf(o.limits)
+				if err != nil {
+					return n, err
+				}
+				did, why, err := q.deliverResult(team, o.id, o.session, o.maker.Turn, j, to, name, agent, budget, nil)
 				if errors.Is(err, ErrFull) {
-					return n, nil // the queue is full: the cursor stays, try again later
+					hitFull = true
+					break
 				}
 				if err != nil {
 					return n, err
@@ -380,30 +445,39 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
 					n++
 				}
 				q.reportRefused(o.id, o.session, j, why)
-			}
-			if err := q.tx(func(tx *sql.Tx) error {
-				if fired {
-					// A held turn is read too: its row says so, with no job yet.
+				if err := q.tx(func(tx *sql.Tx) error {
 					if _, err := tx.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
 						o.id, e.Turn, did, why, nanos(q.now())); err != nil {
 						return fmt.Errorf("queue: write on fire: %w", err)
 					}
+					return nil
+				}); err != nil {
+					return n, err
 				}
-				if held != "" {
-					if _, err := tx.Exec(`UPDATE ons SET held = ? WHERE id = ?`, held, o.id); err != nil {
-						return fmt.Errorf("queue: hold a result: %w", err)
-					}
-				}
-				if _, err := tx.Exec(`UPDATE ons SET cursor = ? WHERE id = ? AND COALESCE(cursor, 0) < ?`, e.Seq, o.id, e.Seq); err != nil {
-					return fmt.Errorf("queue: move on cursor: %w", err)
-				}
-				return nil
-			}); err != nil {
+			}
+			if hitFull {
+				break
+			}
+			advanced = e.Seq
+		}
+
+		if advanced > startCursor {
+			if err := q.advanceWatchCursor(team, evName, storedCursor, hadRow, advanced); err != nil {
 				return n, err
 			}
 		}
-		if o.report != OnReportDone {
+		if hitFull {
+			return n, nil
+		}
+	}
+
+	for _, o := range ons {
+		if o.report != OnReportDone || (o.held == "" && !newlyHeld[o.id]) {
 			continue
+		}
+		budget, err := limitsOf(o.limits)
+		if err != nil {
+			return n, err
 		}
 		did, full, err := q.releaseHeld(team, o, to, name, agent, budget)
 		if err != nil {
@@ -419,13 +493,76 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
 	return n, nil
 }
 
+// syncWatchCursorOnRegister ensures watch_cursors for (team, event) never sits
+// ahead of a newly registered watch-on's starting seq from. On an upgraded DB
+// with no watch_cursors row yet, it seeds the row from the minimum cursor across
+// all live watch-ons (including the one just inserted) so older ons miss nothing.
+func syncWatchCursorOnRegister(tx *sql.Tx, team, event string, from int64) error {
+	var cur int64
+	switch err := tx.QueryRow(`SELECT cursor FROM watch_cursors WHERE team = ? AND event = ?`, team, event).Scan(&cur); {
+	case err == nil:
+		if from < cur {
+			if _, err := tx.Exec(`UPDATE watch_cursors SET cursor = ? WHERE team = ? AND event = ? AND cursor > ?`,
+				from, team, event, from); err != nil {
+				return fmt.Errorf("queue: rewind watch cursor: %w", err)
+			}
+		}
+		return nil
+	case errors.Is(err, sql.ErrNoRows):
+		var minCur int64
+		if err := tx.QueryRow(`SELECT COALESCE(MIN(COALESCE(cursor, 0)), ?) FROM ons
+			WHERE team = ? AND event = ? AND subject = '' AND filter IS NOT NULL AND off IS NULL`,
+			from, team, event).Scan(&minCur); err != nil {
+			return fmt.Errorf("queue: read watch cursor seed: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO watch_cursors(team, event, cursor) VALUES(?,?,?)`, team, event, minCur); err != nil {
+			return fmt.Errorf("queue: seed watch cursor: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("queue: read watch cursor: %w", err)
+	}
+}
+
+func (q *Queue) readWatchCursor(team, event string) (int64, bool, error) {
+	var cur int64
+	switch err := q.db.QueryRow(`SELECT cursor FROM watch_cursors WHERE team = ? AND event = ?`, team, event).Scan(&cur); {
+	case err == nil:
+		return cur, true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, false, nil
+	default:
+		return 0, false, fmt.Errorf("queue: read watch cursor: %w", err)
+	}
+}
+
+// advanceWatchCursor moves watch_cursors to next only when the stored cursor
+// still matches what FireWatchOns read, so a concurrent RegisterWatchOn rewind
+// to an earlier seq is never overwritten.
+func (q *Queue) advanceWatchCursor(team, event string, expected int64, hadRow bool, next int64) error {
+	return q.tx(func(tx *sql.Tx) error {
+		if hadRow {
+			if _, err := tx.Exec(`UPDATE watch_cursors SET cursor = ? WHERE team = ? AND event = ? AND cursor = ?`,
+				next, team, event, expected); err != nil {
+				return fmt.Errorf("queue: move watch cursor: %w", err)
+			}
+			return nil
+		}
+		if _, err := tx.Exec(`INSERT INTO watch_cursors(team, event, cursor) VALUES(?,?,?)
+			ON CONFLICT(team, event) DO NOTHING`, team, event, next); err != nil {
+			return fmt.Errorf("queue: init watch cursor: %w", err)
+		}
+		return nil
+	})
+}
+
 // watchOn is a live on over a session, as FireWatchOns reads it.
 type watchOn struct {
-	id, event, session, report string
-	maker                      Maker
-	filter                     OnFilter
-	limits                     sql.NullString
-	cursor                     int64
+	id, event, session, report, held string
+	maker                            Maker
+	filter                           OnFilter
+	limits                           sql.NullString
+	cursor                           int64
 }
 
 // onOff says whether on id has been removed.

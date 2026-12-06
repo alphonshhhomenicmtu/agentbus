@@ -324,6 +324,16 @@ CREATE TABLE IF NOT EXISTS on_fires (
 	created INTEGER NOT NULL,
 	PRIMARY KEY (on_id, key)
 );
+-- Shared record position for live ons over sessions of one team and event kind
+-- (watchon.go): FireWatchOns reads each event kind once past this seq and fans
+-- the page out by watched session, so an idle tick is one read and an unrelated
+-- turn's end writes one cursor row rather than one per standing on.
+CREATE TABLE IF NOT EXISTS watch_cursors (
+	team   TEXT NOT NULL REFERENCES teams(id),
+	event  TEXT NOT NULL,
+	cursor INTEGER NOT NULL,
+	PRIMARY KEY (team, event)
+);
 CREATE TABLE IF NOT EXISTS attempt_events (
 	attempt TEXT NOT NULL REFERENCES attempts(id),
 	seq     INTEGER NOT NULL,
